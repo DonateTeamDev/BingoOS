@@ -1,5 +1,4 @@
 @echo off
-"C:\Program Files\qemu\qemu-system-i386.exe" ^
-    -drive format=raw,file=build\bingo.img ^
-    -serial stdio ^
-    -display gtk
+set "ROOT=%~dp0"
+cd /d "%ROOT%"
+qemu-system-i386.exe -drive file="%ROOT%build\bingo.img",format=raw,if=ide,index=0 -boot c -serial stdio -display gtk

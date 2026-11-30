@@ -6,6 +6,8 @@ VGA_CELLS  equ VGA_WIDTH * VGA_HEIGHT
 
 vga_row  db 0
 vga_col  db 0
+public vga_row
+public vga_col
 vga_attr db 0x07
 
 ; Последняя позиция, отправленная в VGA CRTC.

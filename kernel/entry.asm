@@ -1,12 +1,17 @@
-; BingoOS entry — точка входа ядра (32-bit)
-format binary
+
+; BingoOS ELF entry — 32-bit kernel
+format ELF
 use32
-org 0x10000
+
+section '.text' executable
+
+public _start
 
 _start:
     cli
     cld
 
+    ; Protected-mode data selectors from Stage2 GDT
     mov ax, 0x10
     mov ds, ax
     mov es, ax
@@ -14,8 +19,10 @@ _start:
     mov gs, ax
     mov ss, ax
 
+    ; Kernel stack
     mov esp, 0x90000
 
+    ; Enter kernel main
     call kmain
 
 .halt:

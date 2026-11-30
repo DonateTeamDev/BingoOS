@@ -1,0 +1,22 @@
+[package]
+name = "bingoos-fs"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "bingoos_fs"
+crate-type = ["staticlib"]
+
+[profile.dev]
+panic = "abort"
+opt-level = 0
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+debug = false
+
+[dependencies]

@@ -1,6 +1,31 @@
-; AxionOS stage1 — MBR
+
+; BingoOS Stage 1 — FAT12 Boot Sector
 format binary
 org 0x7C00
+
+; FAT12 BPB
+jmp short start
+nop
+db 'BINGOOS '       ; OEM name
+dw 512              ; Bytes per sector
+db 1                ; Sectors per cluster
+dw 113    			; Reserved sectors
+db 2                ; Number of FATs
+dw 224              ; Root directory entries
+dw 2880             ; Total sectors
+db 0xF0             ; Media descriptor
+dw 9                ; Sectors per FAT
+dw 18               ; Sectors per track
+dw 2                ; Number of heads
+dd 0                ; Hidden sectors
+dd 0                ; Total sectors (32-bit)
+
+db 0                ; Drive number
+db 0                ; Reserved
+db 0x29             ; Extended boot signature
+dd 0x20261124       ; Volume serial
+db 'BINGOOS    '    ; Volume label (11 bytes)
+db 'FAT12   '       ; Filesystem type (8 bytes)
 
 start:
     cli
@@ -10,9 +35,15 @@ start:
     mov ss, ax
     mov sp, 0x7C00
     sti
+	
+	mov ah, 0x0E
+	mov al, '1'
+	mov bh, 0
+    int 0x10
 
-    mov [0x7E00], dl        ; сохраняем boot_drive
+    mov [0x7E00], dl
 
+    ; Load stage2 from CHS sector 2
     mov ah, 0x02
     mov al, 1
     mov ch, 0
@@ -41,6 +72,7 @@ print16:
 .done:
     ret
 
+boot_drive db 0
 msg_disk_error db 'Disk error!', 0
 
 times 510-($-$$) db 0
