@@ -1,6 +1,3 @@
-@@ -1,2 +1,31 @@
-# BingoOS-VIBECODED-
-OS on Assembler. in future i can add an rust, and a shell
 # BingoOS
 
 **BingoOS** is an experimental 32-bit x86 hobby operating system built with Assembly and Rust.
