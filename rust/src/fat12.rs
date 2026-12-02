@@ -2,6 +2,7 @@ use core::ptr;
 
 use crate::ata;
 
+static mut PARTITION_LBA: u32 = 0;
 static mut ACTIVE_DRIVE: u32 = 0;
 
 #[no_mangle]
@@ -107,7 +108,7 @@ static mut TOTAL_SECTORS: u32 = 0;
 static mut SECTORS_PER_CLUSTER: u32 = 0;
 
 static mut CURRENT_DIR_DEPTH: usize = 0;
-static mut CURRENT_DIR_NAMES: [[u8; 11]; 16] = [[0; 11]; 16];
+static mut CURRENT_DIR_NAMES: [[u8; 128]; 16] = [[0; 128]; 16];
 
 static mut FAT1_LBA: u32 = 0;
 static mut ROOT_LBA: u32 = 0;
@@ -486,6 +487,379 @@ unsafe fn print_filename(entry: *const u8) {
 }
 
 // ============================================================
+// VFAT LONG FILE NAME - BASIC HELPERS
+// ============================================================
+
+const LFN_MAX_BYTES: usize = 127;
+const LFN_ENTRY_ATTR: u8 = 0x0F;
+
+// Читает и проверяет ASCII-имя из командной строки.
+unsafe fn read_lfn_name(
+    input: *const u8,
+    output: &mut [u8; 128],
+) -> Result<usize, u32> {
+    if input.is_null() {
+        return Err(10);
+    }
+
+    for i in 0..128 {
+        output[i] = 0;
+    }
+
+    let mut len = 0usize;
+
+    while len < LFN_MAX_BYTES {
+        let c = ptr::read(input.add(len));
+
+        if c == 0 {
+            break;
+        }
+
+        // Пока поддерживаем ASCII.
+        if !(0x20..=0x7E).contains(&c) {
+            return Err(10);
+        }
+
+        // Символы, запрещённые в именах FAT.
+        if c == b'"'
+            || c == b'*'
+            || c == b'/'
+            || c == b':'
+            || c == b'<'
+            || c == b'>'
+            || c == b'?'
+            || c == b'\\'
+            || c == b'|'
+        {
+            return Err(10);
+        }
+
+        output[len] = c;
+        len += 1;
+    }
+
+    if len == 0 || len > LFN_MAX_BYTES {
+        return Err(10);
+    }
+
+    // Если буфер закончился, проверяем, что имя не длиннее лимита.
+    if len == LFN_MAX_BYTES && ptr::read(input.add(len)) != 0 {
+        return Err(10);
+    }
+
+    // FAT не допускает точку или пробел в конце имени.
+    if output[len - 1] == b'.' || output[len - 1] == b' ' {
+        return Err(10);
+    }
+
+    Ok(len)
+}
+
+// Контрольная сумма короткого имени 8.3.
+fn lfn_checksum(short_name: &[u8; 11]) -> u8 {
+    let mut sum = 0u8;
+
+    for &byte in short_name {
+        sum = sum.rotate_right(1).wrapping_add(byte);
+    }
+
+    sum
+}
+
+// Генерирует уникальный короткий псевдоним вида REDMIN~1.
+unsafe fn make_lfn_alias(
+    dir_cluster: u16,
+    name: &[u8],
+    len: usize,
+    output: &mut [u8; 11],
+) -> Result<(), u32> {
+    if len == 0 || len > LFN_MAX_BYTES {
+        return Err(10);
+    }
+
+    for i in 0..11 {
+        output[i] = b' ';
+    }
+
+    // Находим последнюю точку — начало расширения.
+    let mut dot = len;
+
+    for i in 0..len {
+        if name[i] == b'.' {
+            dot = i;
+        }
+    }
+
+    let base_end = dot;
+
+    if base_end == 0 {
+        return Err(10);
+    }
+
+    // Формируем очищенную основу короткого имени.
+    let mut base = [0u8; 128];
+    let mut base_len = 0usize;
+
+    for i in 0..base_end {
+        let mut c = name[i];
+
+        if c.is_ascii_lowercase() {
+            c = c.to_ascii_uppercase();
+        }
+
+        if c.is_ascii_alphanumeric() || c == b'_' || c == b'-' {
+            base[base_len] = c;
+            base_len += 1;
+        }
+    }
+
+    if base_len == 0 {
+        base[0] = b'F';
+        base[1] = b'I';
+        base[2] = b'L';
+        base[3] = b'E';
+        base_len = 4;
+    }
+
+    // Короткое расширение — максимум три допустимых символа.
+    let mut ext = [b' '; 3];
+    let mut ext_len = 0usize;
+
+    if dot < len {
+        for i in (dot + 1)..len {
+            let mut c = name[i];
+
+            if c.is_ascii_lowercase() {
+                c = c.to_ascii_uppercase();
+            }
+
+            if c.is_ascii_alphanumeric() || c == b'_' || c == b'-' {
+                if ext_len < 3 {
+                    ext[ext_len] = c;
+                    ext_len += 1;
+                }
+            }
+        }
+    }
+
+    // Перебираем номера, пока не найдём свободный псевдоним.
+    for number in 1u32..100000 {
+        let mut digits = [0u8; 5];
+        let mut digit_count = 0usize;
+        let mut value = number;
+
+        while value > 0 {
+            digits[digit_count] = b'0' + (value % 10) as u8;
+            digit_count += 1;
+            value /= 10;
+        }
+
+        let prefix_len = 7usize.saturating_sub(digit_count);
+
+        for i in 0..11 {
+            output[i] = b' ';
+        }
+
+        let copy_len = base_len.min(prefix_len);
+
+        for i in 0..copy_len {
+            output[i] = base[i];
+        }
+
+        output[copy_len] = b'~';
+
+        for i in 0..digit_count {
+            output[copy_len + 1 + i] =
+                digits[digit_count - 1 - i];
+        }
+
+        for i in 0..ext_len {
+            output[8 + i] = ext[i];
+        }
+
+        if find_dir_entry(dir_cluster, output).is_none() {
+            return Ok(());
+        }
+    }
+
+    Err(11)
+}
+
+// Создаёт одну LFN-запись.
+// sequence: номер части, начиная с 1.
+// total: общее количество частей.
+fn make_lfn_entry(
+    name: &[u8],
+    len: usize,
+    sequence: u8,
+    total: u8,
+    checksum: u8,
+    output: &mut [u8; 32],
+) -> Result<(), u32> {
+    if sequence == 0 || sequence > total || len > LFN_MAX_BYTES {
+        return Err(12);
+    }
+
+    for i in 0..32 {
+        output[i] = 0xFF;
+    }
+
+    output[0] = sequence
+        | if sequence == total { 0x40 } else { 0 };
+
+    output[11] = LFN_ENTRY_ATTR;
+    output[12] = 0;
+    output[13] = checksum;
+    output[26] = 0;
+    output[27] = 0;
+
+    let mut chars = [0xFFFFu16; 13];
+    let start = (sequence as usize - 1) * 13;
+
+    for i in 0..13 {
+        let position = start + i;
+
+        if position < len {
+            chars[i] = name[position] as u16;
+        } else if position == len {
+            chars[i] = 0;
+        }
+    }
+
+    let offsets = [
+        1usize, 3, 5, 7, 9,
+        14, 16, 18, 20, 22, 24,
+        28, 30,
+    ];
+
+    for i in 0..13 {
+        output[offsets[i]] = chars[i] as u8;
+        output[offsets[i] + 1] = (chars[i] >> 8) as u8;
+    }
+
+    Ok(())
+}
+
+
+// ============================================================
+// VFAT LONG FILE NAME - READING
+// ============================================================
+
+fn lfn_store_entry(
+    entry: &[u8; 32],
+    chars: &mut [u16; 130],
+    expected_total: &mut u8,
+    expected_sequence: &mut u8,
+    checksum: &mut u8,
+) -> bool {
+    let sequence = entry[0] & 0x1F;
+
+    if entry[0] & 0x40 != 0 {
+        if sequence == 0 || sequence > 10 {
+            return false;
+        }
+
+        for c in chars.iter_mut() {
+            *c = 0xFFFF;
+        }
+
+        *expected_total = sequence;
+        *expected_sequence = sequence;
+        *checksum = entry[13];
+    }
+
+    if sequence == 0
+        || sequence != *expected_sequence
+        || entry[11] != LFN_ENTRY_ATTR
+        || entry[12] != 0
+        || entry[13] != *checksum
+        || entry[26] != 0
+        || entry[27] != 0
+    {
+        *expected_total = 0;
+        *expected_sequence = 0;
+        return false;
+    }
+
+    let offsets = [
+        1usize, 3, 5, 7, 9,
+        14, 16, 18, 20, 22, 24,
+        28, 30,
+    ];
+
+    let start = (sequence as usize - 1) * 13;
+
+    for i in 0..13 {
+        chars[start + i] =
+            u16::from_le_bytes([entry[offsets[i]], entry[offsets[i] + 1]]);
+    }
+
+    *expected_sequence -= 1;
+    true
+}
+
+fn lfn_finish(
+    short_entry: &[u8; 32],
+    chars: &[u16; 130],
+    expected_total: u8,
+    expected_sequence: u8,
+    checksum: u8,
+    output: &mut [u8; 128],
+) -> Option<usize> {
+    if expected_total == 0 || expected_sequence != 0 {
+        return None;
+    }
+
+    let mut short_name = [0u8; 11];
+
+    for i in 0..11 {
+        short_name[i] = short_entry[i];
+    }
+
+    if lfn_checksum(&short_name) != checksum {
+        return None;
+    }
+
+    let mut len = 0usize;
+
+    for &character in chars.iter() {
+        if character == 0 {
+            break;
+        }
+
+        if character == 0xFFFF {
+            continue;
+        }
+
+        // Пока выводим только ASCII.
+        if character < 0x20 || character > 0x7E {
+            return None;
+        }
+
+        if len >= LFN_MAX_BYTES {
+            return None;
+        }
+
+        output[len] = character as u8;
+        len += 1;
+    }
+
+    if len == 0 {
+        return None;
+    }
+
+    output[len] = 0;
+    Some(len)
+}
+
+unsafe fn read_partition_sector(
+    lba: u32,
+    buffer: *mut u8,
+) -> Result<(), u32> {
+    read_sector(PARTITION_LBA + lba, buffer)
+}
+
+// ============================================================
 // FIND ROOT DIRECTORY ENTRY
 // ============================================================
 
@@ -694,6 +1068,108 @@ unsafe fn find_dir_entry_record(
     None
 }
 
+// Результат поиска по длинному имени или короткому псевдониму 8.3.
+#[derive(Clone, Copy)]
+struct FoundDirEntry {
+    entry: [u8; 32],
+    location: DirLocation,
+    lfn_locations: [DirLocation; 10],
+    lfn_count: usize,
+}
+
+fn ascii_name_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0..a.len() {
+        if a[i].to_ascii_lowercase() != b[i].to_ascii_lowercase() {
+            return false;
+        }
+    }
+    true
+}
+
+// Ищет компонент пути. Сначала сравнивает отображаемое LFN,
+// затем допускает ввод короткого псевдонима 8.3.
+unsafe fn find_dir_entry_lfn(
+    dir_cluster: u16,
+    input: *const u8,
+) -> Option<FoundDirEntry> {
+    let mut requested = [0u8; 128];
+    let requested_len = read_lfn_name(input, &mut requested).ok()?;
+    let mut short_requested = [b' '; 11];
+    let has_short = make_filename(input, &mut short_requested).is_ok();
+
+    let empty = DirLocation { lba: 0, offset: 0, root_offset: usize::MAX };
+    let mut lfn_locations = [empty; 10];
+    let mut lfn_count = 0usize;
+    let mut chars = [0xFFFFu16; 130];
+    let mut total = 0u8;
+    let mut sequence = 0u8;
+    let mut checksum = 0u8;
+    let limit = if dir_cluster == 0 { ROOT_ENTRIES } else {
+        CLUSTER_COUNT * SECTORS_PER_CLUSTER * 16
+    };
+
+    for index in 0..limit {
+        let (entry, location) = dir_entry_at(dir_cluster, index)?;
+        if entry[0] == 0 { break; }
+        if entry[0] == 0xE5 {
+            lfn_count = 0; total = 0; sequence = 0;
+            continue;
+        }
+        if entry[11] == LFN_ENTRY_ATTR {
+            if lfn_count < 10 {
+                lfn_locations[lfn_count] = location;
+                lfn_count += 1;
+            } else {
+                lfn_count = 0;
+            }
+            let _ = lfn_store_entry(&entry, &mut chars, &mut total, &mut sequence, &mut checksum);
+            continue;
+        }
+        if entry[11] & 0x08 != 0 {
+            lfn_count = 0; total = 0; sequence = 0;
+            continue;
+        }
+
+        let mut displayed = [0u8; 128];
+        let displayed_len = lfn_finish(&entry, &chars, total, sequence, checksum, &mut displayed);
+        let long_match = match displayed_len {
+            Some(len) => ascii_name_eq(&displayed[..len], &requested[..requested_len]),
+            None => false,
+        };
+        let short_match = has_short && filename_matches(entry.as_ptr(), &short_requested);
+
+        if long_match || short_match {
+            return Some(FoundDirEntry {
+                entry, location,
+                lfn_locations,
+                lfn_count: if long_match { lfn_count } else { 0 },
+            });
+        }
+        lfn_count = 0; total = 0; sequence = 0;
+    }
+    None
+}
+
+// Помечает LFN-записи, связанные с найденной короткой записью.
+unsafe fn delete_lfn_records(found: &FoundDirEntry) -> Result<(), u32> {
+    for i in 0..found.lfn_count {
+        let location = found.lfn_locations[i];
+        let mut record = [0u8; 32];
+        if location.root_offset != usize::MAX {
+            let root = ptr::addr_of!(ROOT.0) as *const u8;
+            for j in 0..32 { record[j] = ptr::read(root.add(location.root_offset + j)); }
+        } else {
+            read_sector(location.lba, ptr::addr_of_mut!(SECTOR.0) as *mut u8)?;
+            let sector = ptr::addr_of!(SECTOR.0) as *const u8;
+            for j in 0..32 { record[j] = ptr::read(sector.add(location.offset + j)); }
+        }
+        record[0] = 0xE5;
+        write_dir_entry(location, &record)?;
+    }
+    Ok(())
+}
+
 // Ищет запись по имени в указанном каталоге.
 unsafe fn find_dir_entry(
     dir_cluster: u16,
@@ -761,6 +1237,233 @@ unsafe fn find_free_dir_entry(
     None
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn rust_fat12_mkdir(
+    filename: *const u8,
+) -> u32 {
+    if !MOUNTED {
+        return 1;
+    }
+
+    // Читаем длинное имя.
+    let mut long_name = [0u8; 128];
+
+    let name_len = match read_lfn_name(filename, &mut long_name) {
+        Ok(value) => value,
+        Err(_) => {
+            print(b"Invalid directory name\n");
+            return 2;
+        }
+    };
+
+    let parent = CURRENT_DIR_CLUSTER;
+
+    if find_dir_entry_lfn(parent, filename).is_some() {
+        print(b"Name already exists\n");
+        return 3;
+    }
+
+    // Генерируем короткий псевдоним 8.3.
+    let mut short_name = [b' '; 11];
+
+    if make_lfn_alias(
+        parent,
+        &long_name,
+        name_len,
+        &mut short_name,
+    ).is_err() {
+        print(b"Cannot create short filename\n");
+        return 3;
+    }
+
+    // Количество LFN-записей.
+    let lfn_count = (name_len + 12) / 13;
+
+    // LFN-записи + короткая запись.
+    let required = lfn_count + 1;
+
+    let locations = match find_free_dir_run(
+		parent,
+		required,
+	) {
+        Some(value) => value,
+        None => {
+            print(b"Directory full\n");
+            return 4;
+        }
+    };
+
+    // Выделяем кластер для нового каталога.
+    let cluster = match find_free_cluster() {
+        Some(value) => value,
+        None => {
+            print(b"Disk full\n");
+            return 5;
+        }
+    };
+
+    if clear_directory_cluster(cluster).is_err() {
+        return 6;
+    }
+
+    // Создаём ".".
+    let mut dot = [0u8; 32];
+
+    for i in 0..11 {
+        dot[i] = b' ';
+    }
+
+    dot[0] = b'.';
+    dot[11] = 0x10;
+
+    ptr::write_unaligned(
+        dot.as_mut_ptr().add(26) as *mut u16,
+        cluster,
+    );
+
+    // Создаём "..".
+    let mut dotdot = [0u8; 32];
+
+    for i in 0..11 {
+        dotdot[i] = b' ';
+    }
+
+    dotdot[0] = b'.';
+    dotdot[1] = b'.';
+    dotdot[11] = 0x10;
+
+    ptr::write_unaligned(
+        dotdot.as_mut_ptr().add(26) as *mut u16,
+        parent,
+    );
+
+    // Записываем "." и "..".
+    let sector = ptr::addr_of_mut!(SECTOR.0) as *mut u8;
+
+    for i in 0..SECTOR_SIZE {
+        ptr::write(sector.add(i), 0);
+    }
+
+    for i in 0..32 {
+        ptr::write(sector.add(i), dot[i]);
+        ptr::write(sector.add(32 + i), dotdot[i]);
+    }
+
+    if write_sector(cluster_lba(cluster), sector).is_err() {
+        return 7;
+    }
+
+    // Резервируем кластер.
+    fat_set(cluster, FAT_EOC);
+
+    if save_fat().is_err() {
+        return 8;
+    }
+
+    // Контрольная сумма короткого имени.
+    let checksum = lfn_checksum(&short_name);
+
+    // LFN-записи располагаются в обратном порядке:
+    // N|0x40, N-1, ..., 2, 1.
+    for i in 0..lfn_count {
+        let sequence = (lfn_count - i) as u8;
+
+        let mut lfn_entry = [0u8; 32];
+
+        if make_lfn_entry(
+            &long_name,
+            name_len,
+            sequence,
+            lfn_count as u8,
+            checksum,
+            &mut lfn_entry,
+        ).is_err() {
+            return 9;
+        }
+
+        if write_dir_entry(locations[i], &lfn_entry).is_err() {
+            return 10;
+        }
+    }
+
+    // Создаём короткую запись каталога.
+    let mut entry = [0u8; 32];
+
+    for i in 0..11 {
+        entry[i] = short_name[i];
+    }
+
+    entry[11] = 0x10;
+
+    ptr::write_unaligned(
+        entry.as_mut_ptr().add(26) as *mut u16,
+        cluster,
+    );
+
+    if write_dir_entry(
+        locations[lfn_count],
+        &entry,
+    ).is_err() {
+        return 11;
+    }
+
+    print(b"Directory created\n");
+    0
+}
+
+unsafe fn find_free_dir_run(
+    dir_cluster: u16,
+    required: usize,
+) -> Option<[DirLocation; 11]> {
+    if required == 0 || required > 11 {
+        return None;
+    }
+
+    let empty = DirLocation {
+        lba: 0,
+        offset: 0,
+        root_offset: usize::MAX,
+    };
+
+    let mut locations = [empty; 11];
+    let mut count = 0usize;
+
+    let limit = if dir_cluster == 0 {
+        ROOT_ENTRIES
+    } else {
+        CLUSTER_COUNT * SECTORS_PER_CLUSTER * 16
+    };
+
+    let mut end_seen = false;
+
+    for index in 0..limit {
+        let (entry, location) =
+            match dir_entry_at(dir_cluster, index) {
+                Some(value) => value,
+                None => break,
+            };
+
+        let first = entry[0];
+
+        if first == 0 {
+            end_seen = true;
+        }
+
+        if end_seen || first == 0xE5 {
+            locations[count] = location;
+            count += 1;
+
+            if count == required {
+                return Some(locations);
+            }
+        } else {
+            count = 0;
+        }
+    }
+
+    None
+}
+
 // Записывает запись каталога.
 unsafe fn write_dir_entry(
     location: DirLocation,
@@ -815,209 +1518,72 @@ unsafe fn clear_directory_cluster(
 }
 
 // ============================================================
-// MAKE DIRECTORY
-// ============================================================
-
-#[no_mangle]
-pub unsafe extern "C" fn rust_fat12_mkdir(
-    filename: *const u8,
-) -> u32 {
-    if !MOUNTED {
-        return 1;
-    }
-
-    let mut name = [b' '; 11];
-
-    if make_filename(filename, &mut name).is_err() {
-        print(b"Invalid directory name\n");
-        return 2;
-    }
-
-    let parent = CURRENT_DIR_CLUSTER;
-
-    if find_dir_entry(parent, &name).is_some() {
-        print(b"Directory already exists\n");
-        return 3;
-    }
-
-    let location = match find_free_dir_entry(parent) {
-        Some(value) => value,
-        None => {
-            print(b"Directory full\n");
-            return 4;
-        }
-    };
-
-    let cluster = match find_free_cluster() {
-        Some(value) => value,
-        None => {
-            print(b"Disk full\n");
-            return 5;
-        }
-    };
-
-    if clear_directory_cluster(cluster).is_err() {
-        return 6;
-    }
-
-    // Запись ".".
-    let mut dot = [0u8; 32];
-    for i in 0..11 {
-        dot[i] = b' ';
-    }
-    dot[0] = b'.';
-    dot[11] = 0x10;
-
-    ptr::write_unaligned(
-        dot.as_mut_ptr().add(26) as *mut u16,
-        cluster,
-    );
-
-    // Запись "..".
-    let mut dotdot = [0u8; 32];
-    for i in 0..11 {
-        dotdot[i] = b' ';
-    }
-    dotdot[0] = b'.';
-    dotdot[1] = b'.';
-    dotdot[11] = 0x10;
-
-    ptr::write_unaligned(
-        dotdot.as_mut_ptr().add(26) as *mut u16,
-        parent,
-    );
-
-    // Записываем "." и ".." в первый сектор.
-    let sector = ptr::addr_of_mut!(SECTOR.0) as *mut u8;
-
-    for i in 0..SECTOR_SIZE {
-        ptr::write(sector.add(i), 0);
-    }
-
-    for i in 0..32 {
-        ptr::write(sector.add(i), dot[i]);
-        ptr::write(sector.add(32 + i), dotdot[i]);
-    }
-
-    if write_sector(cluster_lba(cluster), sector).is_err() {
-        return 7;
-    }
-
-    // Резервируем кластер в FAT.
-    fat_set(cluster, FAT_EOC);
-
-    if save_fat().is_err() {
-        return 8;
-    }
-
-    // Создаём запись родительского каталога.
-    let mut entry = [0u8; 32];
-
-    for i in 0..11 {
-        entry[i] = name[i];
-    }
-
-    entry[11] = 0x10;
-
-    ptr::write_unaligned(
-        entry.as_mut_ptr().add(26) as *mut u16,
-        cluster,
-    );
-
-    if write_dir_entry(location, &entry).is_err() {
-        return 9;
-    }
-
-    print(b"Directory created\n");
-    0
-}
-
-// ============================================================
 // CHANGE DIRECTORY
 // ============================================================
 
 #[no_mangle]
-pub unsafe extern "C" fn rust_fat12_cd(
-    path: *const u8,
-) -> u32 {
-    if !MOUNTED || path.is_null() {
-        return 1;
-    }
+pub unsafe extern "C" fn rust_fat12_cd(path: *const u8) -> u32 {
+    if !MOUNTED || path.is_null() { return 1; }
 
-    let first = ptr::read(path);
+    let mut position = 0usize;
+    let mut cluster = CURRENT_DIR_CLUSTER;
+    let mut depth = CURRENT_DIR_DEPTH;
+    let absolute = ptr::read(path) == b'/' || ptr::read(path) == b'\\';
+    if absolute { cluster = 0; depth = 0; }
 
-    // cd \ — корневой каталог.
-    if first == b'\\' || first == b'/' {
-        CURRENT_DIR_CLUSTER = 0;
-		CURRENT_DIR_DEPTH = 0;
-        return 0;
-    }
-
-    let mut name = [b' '; 11];
-
-    if make_filename(path, &mut name).is_err() {
-        print(b"Invalid directory name\n");
-        return 2;
-    }
-
-    let location = match find_dir_entry(
-        CURRENT_DIR_CLUSTER,
-        &name,
-    ) {
-        Some(value) => value,
-        None => {
-            print(b"Directory not found\n");
-            return 3;
+    loop {
+        // Пропускаем повторяющиеся разделители.
+        while ptr::read(path.add(position)) == b'/' || ptr::read(path.add(position)) == b'\\' {
+            position += 1;
         }
-    };
-
-    // Читаем найденную запись.
-    let mut entry = [0u8; 32];
-
-    if location.root_offset != usize::MAX {
-        let root = ptr::addr_of!(ROOT.0) as *const u8;
-
-        for i in 0..32 {
-            entry[i] =
-                ptr::read(root.add(location.root_offset + i));
+        let mut component = [0u8; 128];
+        let mut len = 0usize;
+        while len < 127 {
+            let c = ptr::read(path.add(position));
+            if c == 0 || c == b'/' || c == b'\\' { break; }
+            component[len] = c;
+            len += 1;
+            position += 1;
         }
-    } else {
-        if read_sector(
-            location.lba,
-            ptr::addr_of_mut!(SECTOR.0) as *mut u8,
-        ).is_err() {
-            return 4;
+        if len == 127 {
+            let c = ptr::read(path.add(position));
+            if c != 0 && c != b'/' && c != b'\\' { return 2; }
+        }
+        if len == 0 {
+            if ptr::read(path.add(position)) == 0 { break; }
+            continue;
+        }
+        let next = ptr::read(path.add(position));
+        component[len] = 0;
+
+        if len == 1 && component[0] == b'.' {
+            // Текущий каталог.
+        } else if len == 2 && component[0] == b'.' && component[1] == b'.' {
+            if cluster != 0 {
+                let (parent_entry, _) = match dir_entry_at(cluster, 1) { Some(v) => v, None => return 3 };
+                let parent = ptr::read_unaligned(parent_entry.as_ptr().add(26) as *const u16);
+                if parent != 0 && !valid_cluster(parent) { return 3; }
+                cluster = parent;
+                if depth > 0 { depth -= 1; }
+            }
+        } else {
+            let found = match find_dir_entry_lfn(cluster, component.as_ptr()) {
+                Some(v) => v, None => { print(b"Directory not found\n"); return 4; }
+            };
+            if found.entry[11] & 0x10 == 0 { print(b"Not a directory\n"); return 5; }
+            let child = ptr::read_unaligned(found.entry.as_ptr().add(26) as *const u16);
+            if !valid_cluster(child) { return 6; }
+            if depth >= 16 { print(b"Directory depth limit\n"); return 7; }
+            for i in 0..128 { CURRENT_DIR_NAMES[depth][i] = component[i]; }
+            depth += 1;
+            cluster = child;
         }
 
-        let sector = ptr::addr_of!(SECTOR.0) as *const u8;
-
-        for i in 0..32 {
-            entry[i] =
-                ptr::read(sector.add(location.offset + i));
-        }
+        if next == 0 { break; }
     }
-
-    if entry[11] & 0x10 == 0 {
-        print(b"Not a directory\n");
-        return 5;
-    }
-
-    let cluster =
-        ptr::read_unaligned(entry.as_ptr().add(26) as *const u16);
-
-    if !valid_cluster(cluster) {
-        print(b"Invalid directory cluster\n");
-        return 6;
-    }
-	if CURRENT_DIR_DEPTH >= 16 {
-		print(b"Directory depth limit\n");
-		return 7;
-	}
-
-	CURRENT_DIR_NAMES[CURRENT_DIR_DEPTH] = name;
-	CURRENT_DIR_DEPTH += 1;
 
     CURRENT_DIR_CLUSTER = cluster;
+    CURRENT_DIR_DEPTH = depth;
     0
 }
 
@@ -1049,7 +1615,7 @@ pub unsafe extern "C" fn rust_fat12_cd_parent() -> u32 {
     }
 	if CURRENT_DIR_DEPTH > 0 {
 		CURRENT_DIR_DEPTH -= 1;
-		CURRENT_DIR_NAMES[CURRENT_DIR_DEPTH] = [0; 11];
+		CURRENT_DIR_NAMES[CURRENT_DIR_DEPTH] = [0; 128];
 	}
     CURRENT_DIR_CLUSTER = parent;
     0
@@ -1058,18 +1624,11 @@ pub unsafe extern "C" fn rust_fat12_cd_parent() -> u32 {
 #[no_mangle]
 pub unsafe extern "C" fn rust_fat12_print_path() {
     put_byte(b'\\');
-
     for depth in 0..CURRENT_DIR_DEPTH {
-        if depth > 0 {
-            put_byte(b'\\');
-        }
-
-        let name = CURRENT_DIR_NAMES[depth];
-
-        for i in 0..8 {
-            if name[i] == b' ' {
-                break;
-            }
+        if depth > 0 { put_byte(b'\\'); }
+        let name = &CURRENT_DIR_NAMES[depth];
+        for i in 0..128 {
+            if name[i] == 0 { break; }
             put_byte(name[i]);
         }
     }
@@ -1250,16 +1809,31 @@ pub unsafe extern "C" fn rust_fat12_mount() -> u32 {
         }
     }
 
-    // Check FAT12 reserved entries.
-    if fat_get(0) & 0x00FF != 0x00F0
-        || fat_get(1) < 0x0FF8
-    {
-        return mount_error(8);
-    }
+	print(b"Media: ");
+	print_u32(ptr::read(boot.add(21) as *const u8) as u32);
+
+	print(b" FAT0: ");
+	print_u32(fat_get(0) as u32);
+
+	print(b" FAT1: ");
+	print_u32(fat_get(1) as u32);
+
+	put_byte(b'\n');
+
+    if fat_get(0) != 0x0FF0
+		|| fat_get(1) < 0x0FF8
+	{
+		return mount_error(8);
+	}
 
 	CURRENT_DIR_CLUSTER = 0;
+	CURRENT_DIR_DEPTH = 0;
 
-    MOUNTED = true;
+	for i in 0..16 {
+		CURRENT_DIR_NAMES[i] = [0; 128];
+	}
+
+	MOUNTED = true;
 
     0
 }
@@ -1267,6 +1841,7 @@ pub unsafe extern "C" fn rust_fat12_mount() -> u32 {
 // ============================================================
 // LIST ROOT DIRECTORY
 // ============================================================
+
 
 #[no_mangle]
 pub unsafe extern "C" fn rust_fat12_ls() -> u32 {
@@ -1285,6 +1860,11 @@ pub unsafe extern "C" fn rust_fat12_ls() -> u32 {
 
     let mut count = 0u32;
 
+    let mut lfn_chars = [0xFFFFu16; 130];
+    let mut lfn_total = 0u8;
+    let mut lfn_sequence = 0u8;
+    let mut lfn_sum = 0u8;
+
     for index in 0..limit {
         let (entry, _) = match dir_entry_at(
             CURRENT_DIR_CLUSTER,
@@ -1299,21 +1879,56 @@ pub unsafe extern "C" fn rust_fat12_ls() -> u32 {
         }
 
         if entry[0] == 0xE5 {
+            lfn_total = 0;
+            lfn_sequence = 0;
             continue;
         }
 
         let attr = entry[11];
 
-        if attr == 0x0F || attr & 0x08 != 0 {
+        if attr == LFN_ENTRY_ATTR {
+            lfn_store_entry(
+                &entry,
+                &mut lfn_chars,
+                &mut lfn_total,
+                &mut lfn_sequence,
+                &mut lfn_sum,
+            );
+
             continue;
         }
 
-        // Не показываем служебные записи каталогов.
+        if attr & 0x08 != 0 {
+            lfn_total = 0;
+            lfn_sequence = 0;
+            continue;
+        }
+
+        // Не показываем "." и "..".
         if entry[0] == b'.' {
+            lfn_total = 0;
+            lfn_sequence = 0;
             continue;
         }
 
-        print_filename(entry.as_ptr());
+        let mut long_name = [0u8; 128];
+
+        let long_len = lfn_finish(
+            &entry,
+            &lfn_chars,
+            lfn_total,
+            lfn_sequence,
+            lfn_sum,
+            &mut long_name,
+        );
+
+        lfn_total = 0;
+        lfn_sequence = 0;
+
+        match long_len {
+            Some(len) => print(&long_name[..len]),
+            None => print_filename(entry.as_ptr()),
+        }
 
         if attr & 0x10 != 0 {
             print(b" <DIR>");
@@ -1338,6 +1953,7 @@ pub unsafe extern "C" fn rust_fat12_ls() -> u32 {
     0
 }
 
+
 // ============================================================
 // CAT FILE
 // ============================================================
@@ -1352,24 +1968,11 @@ pub unsafe extern "C" fn rust_fat12_cat(
         return 1;
     }
 
-    let mut name = [b' '; 11];
-
-    if make_filename(filename, &mut name).is_err() {
-        print(b"Invalid filename\n");
-        return 2;
-    }
-
-    // Ищем файл в текущем каталоге, а не только в корне.
-    let (entry, _) = match find_dir_entry_record(
-        CURRENT_DIR_CLUSTER,
-        &name,
-    ) {
+    let found = match find_dir_entry_lfn(CURRENT_DIR_CLUSTER, filename) {
         Some(value) => value,
-        None => {
-            print(b"File not found\n");
-            return 3;
-        }
+        None => { print(b"File not found\n"); return 3; }
     };
+    let entry = found.entry;
 
     if entry[11] & 0x10 != 0 {
         print(b"Is a directory\n");
@@ -1449,17 +2052,12 @@ pub unsafe extern "C" fn rust_fat12_delete_file(
         return 1;
     }
 
-    let mut name = [b' '; 11];
-
-    if make_filename(filename, &mut name).is_err() {
-        return 2;
-    }
-
-    let (mut entry, location) =
-        match find_dir_entry_record(CURRENT_DIR_CLUSTER, &name) {
-            Some(value) => value,
-            None => return 3,
-        };
+    let found = match find_dir_entry_lfn(CURRENT_DIR_CLUSTER, filename) {
+        Some(value) => value,
+        None => return 3,
+    };
+    let mut entry = found.entry;
+    let location = found.location;
 
     // Не разрешаем удалять каталоги.
     if entry[11] & 0x10 != 0 {
@@ -1480,6 +2078,7 @@ pub unsafe extern "C" fn rust_fat12_delete_file(
     if write_dir_entry(location, &entry).is_err() {
         return 6;
     }
+    if delete_lfn_records(&found).is_err() { return 6; }
 
     // Освобождаем занятые файлом кластеры.
     if cluster != 0 {
@@ -1496,6 +2095,95 @@ pub unsafe extern "C" fn rust_fat12_delete_file(
 }
 
 
+const MAX_RMDIR_DEPTH: u32 = 16;
+
+// Рекурсивно удаляет содержимое каталога.
+unsafe fn remove_directory_contents(
+    dir_cluster: u16,
+    depth: u32,
+) -> Result<(), u32> {
+    if depth >= MAX_RMDIR_DEPTH {
+        return Err(20);
+    }
+
+    if !valid_cluster(dir_cluster) {
+        return Err(21);
+    }
+
+    let limit = CLUSTER_COUNT * SECTORS_PER_CLUSTER * 16;
+
+    for index in 0..limit {
+        let (mut child, location) =
+            match dir_entry_at(dir_cluster, index) {
+                Some(value) => value,
+                None => break,
+            };
+
+        // Конец записей каталога.
+        if child[0] == 0 {
+            break;
+        }
+
+        // Удалённая запись.
+        if child[0] == 0xE5 {
+            continue;
+        }
+
+        let attr = child[11];
+
+        // Пропускаем LFN и метки тома.
+        if attr == 0x0F || attr & 0x08 != 0 {
+            continue;
+        }
+
+        // Пропускаем "." и "..".
+        if child[0] == b'.' {
+            continue;
+        }
+
+        let cluster = ptr::read_unaligned(
+            child.as_ptr().add(26) as *const u16
+        );
+
+        if attr & 0x10 != 0 {
+            // Вложенный каталог.
+            if !valid_cluster(cluster) {
+                return Err(22);
+            }
+
+            // Сначала удаляем его содержимое.
+            remove_directory_contents(cluster, depth + 1)?;
+
+            // Помечаем запись каталога удалённой.
+            child[0] = 0xE5;
+
+            write_dir_entry(location, &child)?;
+
+            // Освобождаем цепочку самого каталога.
+            free_chain(cluster)?;
+        } else {
+            // Обычный файл.
+            if cluster != 0 {
+                if !valid_cluster(cluster) {
+                    return Err(23);
+                }
+            }
+
+            // Помечаем запись файла удалённой.
+            child[0] = 0xE5;
+
+            write_dir_entry(location, &child)?;
+
+            // Освобождаем цепочку файла.
+            if cluster != 0 {
+                free_chain(cluster)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn rust_fat12_remove_dir(
     dirname: *const u8,
@@ -1504,78 +2192,51 @@ pub unsafe extern "C" fn rust_fat12_remove_dir(
         return 1;
     }
 
-    let mut name = [b' '; 11];
-
-    if make_filename(dirname, &mut name).is_err() {
-        return 2;
-    }
-
-    let (entry, location) =
-        match find_dir_entry_record(CURRENT_DIR_CLUSTER, &name) {
-            Some(value) => value,
-            None => return 3,
-        };
+    let found = match find_dir_entry_lfn(CURRENT_DIR_CLUSTER, dirname) {
+        Some(value) => value,
+        None => return 3,
+    };
+    let entry = found.entry;
+    let location = found.location;
 
     // Проверяем, что это каталог.
     if entry[11] & 0x10 == 0 {
         return 4;
     }
 
-    let cluster =
-        ptr::read_unaligned(entry.as_ptr().add(26) as *const u16);
+    let cluster = ptr::read_unaligned(
+        entry.as_ptr().add(26) as *const u16
+    );
 
     if !valid_cluster(cluster) {
         return 5;
     }
 
-    // Проверяем, что каталог пустой.
-    let limit = CLUSTER_COUNT * SECTORS_PER_CLUSTER * 16;
-
-    for index in 0..limit {
-        let (child, _) = match dir_entry_at(cluster, index) {
-            Some(value) => value,
-            None => break,
-        };
-
-        if child[0] == 0 {
-            break;
-        }
-
-        if child[0] == 0xE5 {
-            continue;
-        }
-
-        let attr = child[11];
-
-        if attr == 0x0F || attr & 0x08 != 0 {
-            continue;
-        }
-
-        // Пропускаем служебные записи "." и "..".
-        if child[0] == b'.' {
-            continue;
-        }
-
-        // В каталоге есть пользовательская запись.
-        return 6;
+    // Рекурсивно удаляем всё содержимое.
+    if remove_directory_contents(cluster, 0).is_err() {
+        return 8;
     }
 
-    // Помечаем запись каталога удалённой.
+    // Удаляем запись каталога из родительской директории.
     let mut deleted_entry = entry;
     deleted_entry[0] = 0xE5;
 
     if write_dir_entry(location, &deleted_entry).is_err() {
         return 7;
     }
+    if delete_lfn_records(&found).is_err() { return 7; }
 
-    // Освобождаем цепочку кластеров каталога.
+    // Освобождаем цепочку самого каталога.
     if free_chain(cluster).is_err() {
         return 8;
     }
 
+    // Сохраняем изменения FAT.
     if save_fat().is_err() {
         return 9;
     }
+
+    print(b"Directory deleted\n");
 
     0
 }
@@ -1592,19 +2253,11 @@ pub unsafe extern "C" fn rust_fat12_load_file(
         return 1;
     }
 
-    let mut name = [b' '; 11];
-
-    if make_filename(filename, &mut name).is_err() {
-        return 2;
-    }
-
-    let (entry, _) = match find_dir_entry_record(
-        CURRENT_DIR_CLUSTER,
-        &name,
-    ) {
+    let found = match find_dir_entry_lfn(CURRENT_DIR_CLUSTER, filename) {
         Some(value) => value,
         None => return 3,
     };
+    let entry = found.entry;
 
     let attr = entry[11];
 
@@ -1696,180 +2349,116 @@ pub unsafe extern "C" fn rust_fat12_load_file(
 
 #[no_mangle]
 pub unsafe extern "C" fn rust_fat12_save_file() -> u32 {
-    if !MOUNTED {
-        return 1;
-    }
+    if !MOUNTED { return 1; }
 
-    let filename_ptr =
-        ptr::addr_of!(editor_filename) as *const u8;
-
-    let mut name = [b' '; 11];
-
-    if make_filename(filename_ptr, &mut name).is_err() {
-        return 2;
-    }
-
-    let data_ptr =
-        ptr::addr_of!(editor_buffer) as *const u8;
-
-    let file_size =
-        ptr::read_volatile(ptr::addr_of!(editor_length));
-
-    if file_size > 32768 {
-        return 3;
-    }
-
-    // Ищем файл в текущем каталоге.
-    let existing = find_dir_entry_record(
-        CURRENT_DIR_CLUSTER,
-        &name,
-    );
-
-    let (mut entry, location) = match existing {
-        Some((entry, location)) => {
-            if entry[11] & 0x10 != 0 {
-                return 5;
-            }
-
-            (entry, location)
-        }
-
-        None => {
-            let location = match find_free_dir_entry(
-                CURRENT_DIR_CLUSTER,
-            ) {
-                Some(value) => value,
-                None => return 4,
-            };
-
-            ([0u8; 32], location)
-        }
+    let filename_ptr = ptr::addr_of!(editor_filename) as *const u8;
+    let mut long_name = [0u8; 128];
+    let name_len = match read_lfn_name(filename_ptr, &mut long_name) {
+        Ok(value) => value,
+        Err(_) => return 2,
     };
 
-    let old_cluster =
-        ptr::read_unaligned(entry.as_ptr().add(26) as *const u16);
+    let data_ptr = ptr::addr_of!(editor_buffer) as *const u8;
+    let file_size = ptr::read_volatile(ptr::addr_of!(editor_length));
+    if file_size > 32768 { return 3; }
 
-    // Количество кластеров, необходимых для файла.
-    let cluster_size =
-        SECTOR_SIZE as u32 * SECTORS_PER_CLUSTER;
+    let empty = DirLocation { lba: 0, offset: 0, root_offset: usize::MAX };
+    let mut locations = [empty; 11];
+    let mut entry = [0u8; 32];
+    let mut location = empty;
+    let mut short_name = [b' '; 11];
+    let mut is_new = false;
 
-    let clusters_needed =
-        (file_size + cluster_size - 1) / cluster_size;
+    if let Some(found) = find_dir_entry_lfn(CURRENT_DIR_CLUSTER, filename_ptr) {
+        if found.entry[11] & 0x10 != 0 { return 5; }
+        entry = found.entry;
+        location = found.location;
+        for i in 0..11 { short_name[i] = entry[i]; }
+    } else {
+        if make_lfn_alias(CURRENT_DIR_CLUSTER, &long_name, name_len, &mut short_name).is_err() {
+            return 4;
+        }
+        let lfn_count = (name_len + 12) / 13;
+        locations = match find_free_dir_run(CURRENT_DIR_CLUSTER, lfn_count + 1) {
+            Some(value) => value,
+            None => return 4,
+        };
+        location = locations[lfn_count];
+        is_new = true;
+    }
 
-    // Выделяем новую цепочку.
+    let old_cluster = ptr::read_unaligned(entry.as_ptr().add(26) as *const u16);
+    let cluster_size = SECTOR_SIZE as u32 * SECTORS_PER_CLUSTER;
+    let clusters_needed = (file_size + cluster_size - 1) / cluster_size;
+
     let mut first_cluster = 0u16;
     let mut previous_cluster = 0u16;
-
     for _ in 0..clusters_needed {
         let cluster = match find_free_cluster() {
             Some(value) => value,
             None => {
-                if first_cluster != 0 {
-                    let _ = free_chain(first_cluster);
-                }
-
+                if first_cluster != 0 { let _ = free_chain(first_cluster); }
                 return 6;
             }
         };
-
         fat_set(cluster, FAT_EOC);
-
-        if first_cluster == 0 {
-            first_cluster = cluster;
-        }
-
-        if previous_cluster != 0 {
-            fat_set(previous_cluster, cluster);
-        }
-
+        if first_cluster == 0 { first_cluster = cluster; }
+        if previous_cluster != 0 { fat_set(previous_cluster, cluster); }
         previous_cluster = cluster;
     }
 
-    // Записываем содержимое файла.
     let mut cluster = first_cluster;
     let mut offset = 0u32;
-
-    let sector_buffer =
-        ptr::addr_of_mut!(SECTOR.0) as *mut u8;
-
+    let sector_buffer = ptr::addr_of_mut!(SECTOR.0) as *mut u8;
     for _ in 0..clusters_needed {
         if !valid_cluster(cluster) {
+            if first_cluster != 0 { let _ = free_chain(first_cluster); }
             return 7;
         }
-
         for sector_index in 0..SECTORS_PER_CLUSTER {
-            if offset >= file_size {
-                break;
-            }
-
-            for i in 0..SECTOR_SIZE {
-                ptr::write(sector_buffer.add(i), 0);
-            }
-
-            let amount = (file_size - offset)
-                .min(SECTOR_SIZE as u32) as usize;
-
+            if offset >= file_size { break; }
+            for i in 0..SECTOR_SIZE { ptr::write(sector_buffer.add(i), 0); }
+            let amount = (file_size - offset).min(SECTOR_SIZE as u32) as usize;
             for i in 0..amount {
-                let byte =
-                    ptr::read(data_ptr.add(offset as usize + i));
-
-                ptr::write(sector_buffer.add(i), byte);
+                ptr::write(sector_buffer.add(i), ptr::read(data_ptr.add(offset as usize + i)));
             }
-
-            let lba =
-                cluster_lba(cluster) + sector_index;
-
-            if write_sector(lba, sector_buffer).is_err() {
+            if write_sector(cluster_lba(cluster) + sector_index, sector_buffer).is_err() {
+                if first_cluster != 0 { let _ = free_chain(first_cluster); let _ = save_fat(); }
                 return 8;
             }
-
             offset += amount as u32;
         }
-
-        if offset < file_size {
-            cluster = fat_get(cluster);
-        }
+        if offset < file_size { cluster = fat_get(cluster); }
     }
 
-    // Освобождаем старую цепочку.
     if old_cluster >= 2 && valid_cluster(old_cluster) {
-        if free_chain(old_cluster).is_err() {
-            return 9;
+        if free_chain(old_cluster).is_err() { return 9; }
+    }
+    if save_fat().is_err() { return 10; }
+
+    for i in 0..11 { entry[i] = short_name[i]; }
+    entry[11] = 0x20;
+    ptr::write_unaligned(entry.as_mut_ptr().add(26) as *mut u16, first_cluster);
+    ptr::write_unaligned(entry.as_mut_ptr().add(28) as *mut u32, file_size);
+
+    if is_new {
+        let lfn_count = (name_len + 12) / 13;
+        let checksum = lfn_checksum(&short_name);
+        for i in 0..lfn_count {
+            let sequence = (lfn_count - i) as u8;
+            let mut lfn_entry = [0u8; 32];
+            if make_lfn_entry(&long_name, name_len, sequence, lfn_count as u8, checksum, &mut lfn_entry).is_err() {
+                return 11;
+            }
+            if write_dir_entry(locations[i], &lfn_entry).is_err() { return 11; }
         }
     }
 
-    if save_fat().is_err() {
-        return 10;
-    }
-
-    // Обновляем запись файла.
-    for i in 0..11 {
-        entry[i] = name[i];
-    }
-
-    entry[11] = 0x20;
-
-    ptr::write_unaligned(
-        entry.as_mut_ptr().add(26) as *mut u16,
-        first_cluster,
-    );
-
-    ptr::write_unaligned(
-        entry.as_mut_ptr().add(28) as *mut u32,
-        file_size,
-    );
-
-    if write_dir_entry(location, &entry).is_err() {
-        return 11;
-    }
-
-    if flush_disk().is_err() {
-        return 12;
-    }
+    if write_dir_entry(location, &entry).is_err() { return 12; }
+    if flush_disk().is_err() { return 13; }
 
     print(b"Saved: ");
-    print_filename(entry.as_ptr());
+    print(&long_name[..name_len]);
     put_byte(b'\n');
-
     0
 }

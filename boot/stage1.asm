@@ -9,7 +9,7 @@ nop
 db 'BINGOOS '       ; OEM name
 dw 512              ; Bytes per sector
 db 1                ; Sectors per cluster
-dw 113    			; Reserved sectors
+dw 202    			; Reserved sectors
 db 2                ; Number of FATs
 dw 224              ; Root directory entries
 dw 2880             ; Total sectors

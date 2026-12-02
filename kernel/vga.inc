@@ -110,6 +110,7 @@ vga_cursor_sync:
 vga_update_cursor:
     jmp vga_cursor_sync
 
+
 ; AL = символ
 vga_putc:
     cmp al, 13
@@ -119,21 +120,29 @@ vga_putc:
     cmp al, 8
     je near vga_putc_bs
 
+    ; Адрес ячейки в физической VGA-памяти
     movzx ebx, byte [vga_row]
     imul ebx, VGA_WIDTH
     movzx ecx, byte [vga_col]
     add ebx, ecx
-    cmp ebx, VGA_CELLS
+
+    cmp byte [vga_row], VGA_HEIGHT
+    jae vga_putc_done
+
+    cmp byte [vga_col], 60
     jae vga_putc_done
 
     shl ebx, 1
     add ebx, VGA_MEM
+
     mov ah, [vga_attr]
     mov [ebx], ax
 
     inc byte [vga_col]
-    cmp byte [vga_col], VGA_WIDTH
+
+    cmp byte [vga_col], 60
     jb near vga_putc_done
+
     mov byte [vga_col], 0
     inc byte [vga_row]
     jmp vga_putc_scroll
@@ -149,29 +158,60 @@ vga_putc_lf:
 vga_putc_bs:
     cmp byte [vga_col], 0
     je near vga_putc_done
+
     dec byte [vga_col]
     jmp vga_putc_done
 
 vga_putc_scroll:
     cmp byte [vga_row], VGA_HEIGHT
     jb near vga_putc_done
+
     call vga_scroll
 
 vga_putc_done:
-    ; Аппаратный курсор синхронизируется таймером каждые 50 мс.
     ret
+
+
 
 vga_scroll:
     pusha
     cld
 
-    mov edi, VGA_MEM
-    mov esi, VGA_MEM + VGA_WIDTH * 2
-    mov ecx, (VGA_HEIGHT - 1) * VGA_WIDTH
+    mov ebx, 0
+
+.scroll_line:
+    cmp ebx, VGA_HEIGHT - 1
+    jae .clear_last
+
+    ; Источник — следующая строка
+    mov eax, ebx
+    inc eax
+    imul eax, VGA_WIDTH
+    shl eax, 1
+    add eax, VGA_MEM
+    mov esi, eax
+
+    ; Назначение — текущая строка
+    mov eax, ebx
+    imul eax, VGA_WIDTH
+    shl eax, 1
+    add eax, VGA_MEM
+    mov edi, eax
+
+    mov ecx, 60
     rep movsw
 
-    mov edi, VGA_MEM + (VGA_HEIGHT - 1) * VGA_WIDTH * 2
-    mov ecx, VGA_WIDTH
+    inc ebx
+    jmp .scroll_line
+
+.clear_last:
+    mov eax, VGA_HEIGHT - 1
+    imul eax, VGA_WIDTH
+    shl eax, 1
+    add eax, VGA_MEM
+    mov edi, eax
+
+    mov ecx, 60
     mov ax, 0x0720
     rep stosw
 
@@ -179,6 +219,7 @@ vga_scroll:
 
     popa
     ret
+
 
 ; AX = линейная позиция курсора (0..1999)
 vga_set_cursor_pos:

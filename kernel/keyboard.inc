@@ -3,29 +3,29 @@ editor_active db 0
 editor_buffer rb 32769
 editor_length dd 0
 editor_cursor dd 0
-editor_filename rb 13
+editor_filename rb 128
 
 ; Буфер ввода
-input_buffer rb 128
+input_buffer rb 256
 input_len dd 0
 input_pos dd 0
 shift_pressed db 0
 ctrl_pressed db 0
-caps_locked db 0        ; <--- НОВОЕ: Для Caps Lock
+caps_locked db 0
 extended_key db 0
 
 ; История команд
 HISTORY_MAX equ 16
-HISTORY_LEN equ 64
+HISTORY_LEN equ 256
 history_buffer rb HISTORY_MAX * HISTORY_LEN
 history_count dd 0
 history_index dd 0
-draft_buffer rb 128
+draft_buffer rb 256
 
 current_drive db 0
 
 prompt_offset dd 0
-prompt db '> ', 0
+prompt db '>', 0
 
 public editor_buffer
 public editor_length
@@ -176,26 +176,22 @@ isr_keyboard:
 ; ================================================
 
 .print_char:
-
     mov ecx, [input_len]
-    cmp ecx, 127
+    cmp ecx, 255
     jge .done
 
     mov edi, ecx
     mov esi, ecx
-    dec esi
 
 .shift_right_loop:
-
     cmp edi, [input_pos]
     jle .insert_now
 
-    mov bl, [input_buffer + esi]
+    mov bl, [input_buffer + esi - 1]
     mov [input_buffer + edi], bl
 
     dec edi
     dec esi
-
     jmp .shift_right_loop
 
 .insert_now:
@@ -269,7 +265,7 @@ isr_keyboard:
 
     lea edi, [history_buffer + edx]
     mov esi, input_buffer
-    mov ecx, 64
+    mov ecx, HISTORY_LEN
     rep movsb
 
     inc dword [history_count]
@@ -435,14 +431,6 @@ isr_keyboard:
     mov ecx, HISTORY_LEN
     rep movsb
 
-    ; Очищаем остаток буфера
-    mov edi, input_buffer
-    add edi, HISTORY_LEN
-
-    mov ecx, 64
-    xor al, al
-    rep stosb
-
     mov esi, input_buffer
     call strlen
 
@@ -490,14 +478,6 @@ isr_keyboard:
     mov edi, input_buffer
     mov ecx, HISTORY_LEN
     rep movsb
-
-    ; Очищаем остаток буфера
-    mov edi, input_buffer
-    add edi, HISTORY_LEN
-
-    mov ecx, 64
-    xor al, al
-    rep stosb
 
     mov esi, input_buffer
     call strlen
@@ -771,85 +751,71 @@ isr_keyboard:
     popa
     iretd
 
-
 redraw_line:
     pusha
     cld
 
-    ; Проверяем начало строки приглашения
+    ; Получаем начальную позицию приглашения в ячейках.
     mov eax, [prompt_offset]
+
+    test eax, 1
+    jnz .done
+
+    cmp eax, VGA_CELLS * 2
+    jae .done
+
     shr eax, 1
-    cmp eax, 80 * 25
-    jb .valid_start
-
-    xor eax, eax
-    mov [prompt_offset], eax
-
-.valid_start:
     mov ebp, eax
 
-    ; Очищаем остаток экрана
-    mov edi, 0xB8000
-    lea edi, [edi + ebp * 2]
+    ; Адрес начала ввода.
+    mov edi, VGA_MEM
+    mov eax, ebp
+    shl eax, 1
+    add edi, eax
 
-    mov ecx, 80 * 25
-    sub ecx, ebp
+    ; Очищаем область после приглашения.
+    mov edx, VGA_CELLS
+    sub edx, ebp
+    mov ecx, edx
     mov ax, 0x0720
     rep stosw
 
-    ; Восстанавливаем позицию начала приглашения
+    ; Возвращаемся к началу ввода.
+    mov edi, VGA_MEM
     mov eax, ebp
-    xor edx, edx
-    mov ecx, 80
-    div ecx
+    shl eax, 1
+    add edi, eax
 
-    mov [vga_row], al
-    mov [vga_col], dl
-
-    ; Рисуем настоящее приглашение, включая путь
-    call shell_print_prompt
-
-    ; Вычисляем позицию сразу после приглашения
-    movzx eax, byte [vga_row]
-    imul eax, 80
-    movzx edx, byte [vga_col]
-    add eax, edx
-    mov ebx, eax
-
-    ; Выводим введённую команду
-    mov edi, 0xB8000
-    lea edi, [edi + ebx * 2]
-
-    mov esi, input_buffer
+    ; Ограничиваем длину доступным пространством.
     mov ecx, [input_len]
+    mov edx, VGA_CELLS
+    sub edx, ebp
 
-    mov edx, 80 * 25
-    sub edx, ebx
     cmp ecx, edx
-    jbe .print_loop
-
+    jbe .print
     mov ecx, edx
 
-.print_loop:
+.print:
     test ecx, ecx
-    jz .update_cursor
+    jz .cursor
 
+    mov esi, input_buffer
+
+.print_next:
     lodsb
     mov ah, 0x07
     stosw
+    loop .print_next
 
-    dec ecx
-    jmp .print_loop
-
-.update_cursor:
-    ; Позиция курсора после введённого текста
-    mov eax, ebx
+.cursor:
+    ; Позиция курсора.
+    mov eax, ebp
     add eax, [input_pos]
 
-    cmp eax, (80 * 25) - 1
+    cmp eax, VGA_CELLS - 1
     jbe .cursor_valid
 
-    mov eax, (80 * 25) - 1
+    mov eax, VGA_CELLS - 1
 
 .cursor_valid:
     xor edx, edx
@@ -859,6 +825,9 @@ redraw_line:
     mov [vga_row], al
     mov [vga_col], dl
 
+    call vga_cursor_sync
+
+.done:
     popa
     ret
 

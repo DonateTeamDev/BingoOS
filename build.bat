@@ -47,7 +47,7 @@ rem ================================================
 echo.
 echo [3/6] Linking kernel...
 
-"%RUST_LLD%" -flavor gnu -m elf_i386 -no-pie --gc-sections -Map=kernel.map -T linker.ld -o kernel.elf kernel\entry.o rust\target\i686-unknown-none\release\libbingoos_fs.a
+"%RUST_LLD%" -flavor gnu -m elf_i386 -no-pie --gc-sections --icf=all -Map=kernel.map -T linker.ld -o kernel.elf kernel\entry.o rust\target\i686-unknown-none\release\libbingoos_fs.a
 if errorlevel 1 goto :error
 
 rem ================================================
@@ -94,7 +94,7 @@ powershell -NoProfile -Command ^
   "Write-Host ('Kernel: ' + $k + ' bytes');" ^
   "if ($s1 -ne 512) { throw 'Stage1 must be 512 bytes' };" ^
   "if ($s2 -gt 512) { throw 'Stage2 exceeds 512 bytes' };" ^
-  "if ($k -gt 56832) { throw 'Kernel exceeds 111 sectors' }"
+  "if ($k -gt 102400) { throw 'Kernel exceeds 200 sectors' }"
 if errorlevel 1 goto :error
 
 rem ================================================
@@ -112,12 +112,12 @@ powershell -NoProfile -Command ^
   "[Array]::Copy($s1,0,$img,0,$s1.Length);" ^
   "[Array]::Copy($s2,0,$img,512,$s2.Length);" ^
   "[Array]::Copy($k,0,$img,1024,$k.Length);" ^
-  "$img[113*512]=0xF0;" ^
-  "$img[113*512+1]=0xFF;" ^
-  "$img[113*512+2]=0xFF;" ^
-  "$img[122*512]=0xF0;" ^
-  "$img[122*512+1]=0xFF;" ^
-  "$img[122*512+2]=0xFF;" ^
+  "$img[202*512]=0xF0;" ^
+  "$img[202*512+1]=0xFF;" ^
+  "$img[202*512+2]=0xFF;" ^
+  "$img[211*512]=0xF0;" ^
+  "$img[211*512+1]=0xFF;" ^
+  "$img[211*512+2]=0xFF;" ^
   "[IO.File]::WriteAllBytes('%OUT%\bingo.img',$img)"
 
 if errorlevel 1 goto :error

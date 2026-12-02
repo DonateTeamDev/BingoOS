@@ -38,7 +38,7 @@ kmain:
 
     ; Detect all IDE devices.
     call rust_ata_detect_devices
-    test eax,eax
+    test eax, eax
     jz .fat12_failed
 
     ; Get the first detected IDE device.
@@ -47,13 +47,15 @@ kmain:
     ; Mount FAT12 on the selected device.
     push eax
     call rust_fat12_mount_drive
-    add esp,4
+    add esp, 4
 
-    test eax,eax
+    test eax, eax
     jnz .fat12_failed
+
     mov esi, msg_fat12_ready
     call vga_puts
     jmp .init_interrupts
+
 .fat12_failed:
     mov esi, msg_fat12_failed
     call vga_puts
@@ -63,8 +65,8 @@ kmain:
     call idt_init
     call pit_init
 
-	mov esi, msg_type_help
-	call vga_puts
+    mov esi, msg_type_help
+    call vga_puts
 
     lea edi, [input_buffer]
     mov ecx, 128
@@ -76,23 +78,13 @@ kmain:
     rep stosb
 
     call shell_print_prompt
-
-    ; Save the prompt start position for redraw_line.
-    movzx eax, byte [vga_row]
-    imul eax, 80
-    movzx edx, byte [vga_col]
-    add eax, edx
-    sub eax, 5
-    shl eax, 1
-    mov [prompt_offset], eax
-
     sti
 
 halt_loop:
     hlt
     jmp halt_loop
 
-msg_banner db 'BingoOS Console v1.1 - prealpha',13,10,0
+msg_banner db 'BingoOS Console v1.1.1 - prealpha',13,10,0
 msg_type_help db 'Type "help" for list of commands.',13,10,0
 msg_fat12_ready db 'FAT12: mounted',13,10,0
 msg_fat12_failed db 'FAT12: mount failed',13,10,0

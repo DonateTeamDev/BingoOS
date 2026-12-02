@@ -14,7 +14,7 @@ start:
     mov bh, 0
     int 0x10
 
-    mov word [load_remaining], 111
+    mov word [load_remaining], 200
     mov word [load_lba], 2
     mov word [load_segment], 0x1000
 
@@ -32,7 +32,7 @@ start:
     jz error_no_lba
 
     ; Начинаем чтение
-    mov word [load_remaining], 111
+    mov word [load_remaining], 200
     mov word [load_lba], 2
     mov word [load_segment], 0x1000
 

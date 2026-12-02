@@ -1,13 +1,110 @@
+
 shell_execute:
     cmp dword [input_len], 0
     je .ret
 
+    ; Normalize command name to lowercase.
+    ; Arguments and type() text remain unchanged.
+    mov esi, input_buffer
+
+.normalize_command:
+    mov al, [esi]
+    test al, al
+    jz .command_normalized
+
+    cmp al, ' '
+    je .command_normalized
+    cmp al, '('
+    je .command_normalized
+
+    cmp al, 'A'
+    jb .normalize_next
+    cmp al, 'Z'
+    ja .normalize_next
+
+    add byte [esi], 32
+
+.normalize_next:
+    inc esi
+    jmp .normalize_command
+
+.command_normalized:
+
+    ; Drive switching: C:, D:, E:
+    mov al, [input_buffer]
+    cmp al, 'c'
+    jne .check_drive_d
+    cmp byte [input_buffer+1], ':'
+    jne .check_drive_d
+    cmp byte [input_buffer+2], 0
+    jne .check_drive_d
+
+    push 0
+    call rust_fat12_mount_letter
+    add esp, 4
+    test eax, eax
+    jnz .drive_failed
+
+    mov byte [active_drive_letter], 'C'
+    mov esi, msg_drive_c
+    call vga_puts
+    jmp .ret
+
+.check_drive_d:
+    mov al, [input_buffer]
+    cmp al, 'd'
+    jne .check_drive_e
+    cmp byte [input_buffer+1], ':'
+    jne .check_drive_e
+    cmp byte [input_buffer+2], 0
+    jne .check_drive_e
+
+    push 1
+    call rust_fat12_mount_letter
+    add esp, 4
+    test eax, eax
+    jnz .drive_failed
+
+    mov byte [active_drive_letter], 'D'
+    mov esi, msg_drive_d
+    call vga_puts
+    jmp .ret
+
+.check_drive_e:
+    mov al, [input_buffer]
+    cmp al, 'e'
+    jne .check_help
+    cmp byte [input_buffer+1], ':'
+    jne .check_help
+    cmp byte [input_buffer+2], 0
+    jne .check_help
+
+    push 2
+    call rust_fat12_mount_letter
+    add esp, 4
+    test eax, eax
+    jnz .drive_failed
+
+    mov byte [active_drive_letter], 'E'
+    mov esi, msg_drive_e
+    call vga_puts
+    jmp .ret
+
+.drive_failed:
+    mov esi, msg_drive_failed
+    call vga_puts
+    jmp .ret
+
+    ; HELP
+.check_help:
     mov esi, input_buffer
     mov edi, str_help
     call strcmp
     cmp eax, 1
     je .do_help
 
+    ; TYPE
+.check_type:
     cmp byte [input_buffer], 't'
     jne .check_fs
     cmp byte [input_buffer+1], 'y'
@@ -16,6 +113,7 @@ shell_execute:
     jne .check_fs
     cmp byte [input_buffer+3], 'e'
     jne .check_fs
+
     mov al, [input_buffer+4]
     test al, al
     jz .do_type
@@ -26,18 +124,20 @@ shell_execute:
     jmp .check_fs
 
 .check_fs:
+    ; LS / DIR
     mov esi, input_buffer
     mov edi, str_ls
     call strcmp
     cmp eax, 1
     je .do_ls
+
     mov esi, input_buffer
     mov edi, str_dir
     call strcmp
     cmp eax, 1
     je .do_ls
-	
-	; mkdir NAME
+
+    ; MKDIR
     cmp byte [input_buffer], 'm'
     jne .check_cd
     cmp byte [input_buffer+1], 'k'
@@ -48,18 +148,24 @@ shell_execute:
     jne .check_cd
     cmp byte [input_buffer+4], 'r'
     jne .check_cd
+    cmp byte [input_buffer+5], 0
+    je .mkdir_usage
     cmp byte [input_buffer+5], ' '
     je .do_mkdir
+    jmp .check_cd
 
 .check_cd:
-    ; cd ..
+    ; CD
     cmp byte [input_buffer], 'c'
     jne .check_cat
     cmp byte [input_buffer+1], 'd'
     jne .check_cat
+    cmp byte [input_buffer+2], 0
+    je .cd_usage
     cmp byte [input_buffer+2], ' '
     jne .check_cat
 
+    ; cd ..
     cmp byte [input_buffer+3], '.'
     jne .check_cd_root
     cmp byte [input_buffer+4], '.'
@@ -74,83 +180,25 @@ shell_execute:
     cmp byte [input_buffer+3], '/'
     je .do_cd_root
     cmp byte [input_buffer+3], 0
-    je .check_cat
+    je .cd_usage
     jmp .do_cd
 
-    ; Drive switching: C:, D:, E:
-    mov al, [input_buffer]
-    or al, 20h
-    cmp al, 'c'
-    jne .check_drive_d
-    cmp byte [input_buffer+1], ':'
-    jne .check_drive_d
-    cmp byte [input_buffer+2], 0
-    jne .check_drive_d
-    push 0
-    call rust_fat12_mount_letter
-    add esp, 4
-    test eax, eax
-    jnz .drive_failed
-    mov byte [active_drive_letter], 'C'
-    mov esi, msg_drive_c
-    call vga_puts
-    jmp .ret
-
-.check_drive_d:
-    mov al, [input_buffer]
-    or al, 20h
-    cmp al, 'd'
-    jne .check_drive_e
-    cmp byte [input_buffer+1], ':'
-    jne .check_drive_e
-    cmp byte [input_buffer+2], 0
-    jne .check_drive_e
-    push 1
-    call rust_fat12_mount_letter
-    add esp, 4
-    test eax, eax
-    jnz .drive_failed
-	mov byte [active_drive_letter], 'D'
-    mov esi, msg_drive_d
-    call vga_puts
-    jmp .ret
-
-.check_drive_e:
-    mov al, [input_buffer]
-    or al, 20h
-    cmp al, 'e'
-    jne .check_cat
-    cmp byte [input_buffer+1], ':'
-    jne .check_cat
-    cmp byte [input_buffer+2], 0
-    jne .check_cat
-    push 2
-    call rust_fat12_mount_letter
-    add esp, 4
-    test eax, eax
-    jnz .drive_failed
-    mov byte [active_drive_letter], 'E'
-    mov esi, msg_drive_e
-    call vga_puts
-    jmp .ret
-
-.drive_failed:
-    mov esi, msg_drive_failed
-    call vga_puts
-    jmp .ret
-
 .check_cat:
+    ; CAT
     cmp byte [input_buffer], 'c'
     jne .check_edit
     cmp byte [input_buffer+1], 'a'
-    jne .check_screencls
+    jne .check_edit
     cmp byte [input_buffer+2], 't'
-    jne .check_screencls
+    jne .check_edit
+    cmp byte [input_buffer+3], 0
+    je .cat_usage
     cmp byte [input_buffer+3], ' '
     je .do_cat
-
+    jmp .check_edit
 
 .check_edit:
+    ; EDIT
     cmp byte [input_buffer], 'e'
     jne .check_del
     cmp byte [input_buffer+1], 'd'
@@ -159,20 +207,28 @@ shell_execute:
     jne .check_del
     cmp byte [input_buffer+3], 't'
     jne .check_del
+    cmp byte [input_buffer+4], 0
+    je .edit_usage
     cmp byte [input_buffer+4], ' '
     je .do_edit
+    jmp .check_del
 
 .check_del:
+    ; DEL
     cmp byte [input_buffer], 'd'
     jne .check_rmdir
     cmp byte [input_buffer+1], 'e'
     jne .check_rmdir
     cmp byte [input_buffer+2], 'l'
     jne .check_rmdir
+    cmp byte [input_buffer+3], 0
+    je .del_usage
     cmp byte [input_buffer+3], ' '
     je .do_del
+    jmp .check_rmdir
 
 .check_rmdir:
+    ; RMDIR
     cmp byte [input_buffer], 'r'
     jne .check_screencls
     cmp byte [input_buffer+1], 'm'
@@ -183,28 +239,38 @@ shell_execute:
     jne .check_screencls
     cmp byte [input_buffer+4], 'r'
     jne .check_screencls
+    cmp byte [input_buffer+5], 0
+    je .rmdir_usage
     cmp byte [input_buffer+5], ' '
     je .do_rmdir
+    jmp .check_screencls
 
 .check_screencls:
+    ; CTS
     mov esi, input_buffer
-    mov edi, str_screencls
+    mov edi, str_cts
     call strcmp
     cmp eax, 1
     je .do_screencls
+
+    ; BOSVER
     mov esi, input_buffer
     mov edi, str_bosver
     call strcmp
     cmp eax, 1
     je .do_bosver
+
+    ; ABOUTBOS
     mov esi, input_buffer
     mov edi, str_aboutbos
     call strcmp
     cmp eax, 1
     je .do_aboutbos
 
+    ; /r, /t, /s
     cmp byte [input_buffer], '/'
     jne .unknown
+
     cmp byte [input_buffer+1], 'r'
     je .check_restart
     cmp byte [input_buffer+1], 't'
@@ -220,6 +286,7 @@ shell_execute:
     cmp al, ' '
     je .do_restart
     jmp .unknown
+
 .check_time:
     mov al, [input_buffer+2]
     test al, al
@@ -227,18 +294,25 @@ shell_execute:
     cmp al, ' '
     je .do_time
     jmp .unknown
+
 .check_shutdown:
     mov al, [input_buffer+2]
     test al, al
     jz .do_shutdown
     jmp .unknown
 
+; ================================================
+; COMMAND HANDLERS
+; ================================================
+
 .do_help:
     mov esi, msg_help
     call vga_puts
     jmp .ret
+
 .do_type:
     lea esi, [input_buffer+4]
+
 .type_skip:
     mov al, [esi]
     test al, al
@@ -250,11 +324,14 @@ shell_execute:
     cmp al, '"'
     je .type_next
     jmp .type_find_end
+
 .type_next:
     inc esi
     jmp .type_skip
+
 .type_find_end:
     mov edi, esi
+
 .type_scan:
     mov al, [edi]
     test al, al
@@ -265,8 +342,10 @@ shell_execute:
     je .type_cut
     inc edi
     jmp .type_scan
+
 .type_cut:
     mov byte [edi], 0
+
 .type_print:
     call vga_puts
     mov al, 13
@@ -346,7 +425,6 @@ shell_execute:
 .del_error:
     cmp eax, 3
     je .del_not_found
-
     cmp eax, 4
     je .del_is_directory
 
@@ -364,7 +442,6 @@ shell_execute:
     call vga_puts
     jmp .ret
 
-
 .do_rmdir:
     cmp byte [input_buffer+6], 0
     je .rmdir_usage
@@ -376,9 +453,6 @@ shell_execute:
 
     test eax, eax
     jz .rmdir_ok
-
-    cmp eax, 6
-    je .rmdir_not_empty
 
     cmp eax, 3
     je .rmdir_not_found
@@ -397,11 +471,6 @@ shell_execute:
     call vga_puts
     jmp .ret
 
-.rmdir_not_empty:
-    mov esi, msg_rmdir_not_empty
-    call vga_puts
-    jmp .ret
-
 .rmdir_not_found:
     mov esi, msg_rmdir_not_found
     call vga_puts
@@ -412,30 +481,31 @@ shell_execute:
     cmp byte [esi], 0
     je .edit_usage
 
-    ; Очистить имя файла
+    ; Clear filename buffer.
     mov edi, editor_filename
-    mov ecx, 13
+    mov ecx, 128
     xor eax, eax
     rep stosb
 
-    ; Скопировать имя (максимум 12 символов)
+    ; Copy filename (maximum 127 characters).
     lea esi, [input_buffer+5]
     mov edi, editor_filename
-    mov ecx, 12
+    mov ecx, 127
 
 .edit_copy_name:
     lodsb
     test al, al
     jz .edit_name_done
+
     stosb
     loop .edit_copy_name
 
-    ; Если имя длиннее 12 символов — ошибка
+    ; Reject names that exceed the buffer.
     cmp byte [esi], 0
     jne .edit_usage
 
 .edit_name_done:
-    ; Очистить буфер редактора
+    ; Clear editor buffer.
     mov edi, editor_buffer
     mov ecx, 32769
     xor eax, eax
@@ -444,35 +514,45 @@ shell_execute:
     mov dword [editor_length], 0
     mov dword [editor_cursor], 0
 
-    ; Загрузить существующий файл
     push editor_filename
     call rust_fat12_load_file
     add esp, 4
 
-    ; 0 = файл загружен
     test eax, eax
     jz .edit_open
 
-    ; 3 = файл не найден, создаём новый
     cmp eax, 3
     je .edit_open
 
-    ; Другая ошибка загрузки
     mov esi, msg_edit_load_error
     call vga_puts
     jmp .ret
 
 .edit_open:
-    ; Курсор ставим в конец загруженного текста
     mov eax, [editor_length]
     mov [editor_cursor], eax
 
-    ; Включить редактор
     mov byte [editor_active], 1
     call editor_render
     jmp .ret
+
 .edit_usage:
     mov esi, msg_edit_usage
+    call vga_puts
+    jmp .ret
+
+.mkdir_usage:
+    mov esi, msg_usage_mkdir
+    call vga_puts
+    jmp .ret
+
+.cat_usage:
+    mov esi, msg_usage_cat
+    call vga_puts
+    jmp .ret
+
+.cd_usage:
+    mov esi, msg_usage_cd
     call vga_puts
     jmp .ret
 
@@ -480,20 +560,25 @@ shell_execute:
     mov al, 0xFE
     out 0x64, al
     jmp .ret
+
 .do_time:
     call print_time
     jmp .ret
+
 .do_screencls:
     call vga_clear
     jmp .ret
+
 .do_bosver:
     mov esi, msg_bosver
     call vga_puts
     jmp .ret
+
 .do_aboutbos:
     mov esi, msg_aboutbos
     call vga_puts
     jmp .ret
+
 .do_shutdown:
     mov dx, 0x0604
     mov ax, 0x2000
@@ -503,10 +588,8 @@ shell_execute:
 .unknown:
     mov esi, msg_unknown
     call vga_puts
-    mov al, 13
-    call vga_putc
-    mov al, 10
-    call vga_putc
+    jmp .ret
+
 .ret:
     ret
 
@@ -641,7 +724,7 @@ strcmp:
 
 active_drive_letter db 'C'
 drive_prefix db 'C:', 0
-prompt_suffix db '> ', 0
+prompt_suffix db '>', 0
 
 shell_print_prompt:
     mov al, [active_drive_letter]
@@ -654,17 +737,29 @@ shell_print_prompt:
 
     mov esi, prompt_suffix
     call vga_puts
+
+    ; Сохраняем начало ввода после приглашения
+    movzx eax, byte [vga_row]
+    imul eax, 160
+    movzx edx, byte [vga_col]
+    shl edx, 1
+    add eax, edx
+    mov [prompt_offset], eax
+
     ret
 
 str_help db 'help',0
 str_ls db 'ls',0
 str_dir db 'dir',0
-str_screencls db 'screencls',0
+str_cts db 'cts',0
+msg_usage_mkdir db 'Usage: mkdir directory',13,10,0
+msg_usage_cat   db 'Usage: cat file.txt',13,10,0
+msg_usage_cd    db 'Usage: cd directory',13,10,0
 str_bosver db 'bosver',0
 str_aboutbos db 'aboutbos',0
 msg_bosver db 'BingoOS Pre-Alpha',13,10,'Build 01-1.1',13,10,'32-bit Operating System',13,10,0
 msg_aboutbos db 'BingoOS - Hobby Operating System',13,10,'Assembler: FASM 1.73.35',13,10,0
-msg_help db 'Commands:',13,10,'help - command list',13,10,'ls / dir - list current directory',13,10,'mkdir NAME - create directory',13,10,'cd NAME - change directory',13,10,'cd .. - parent directory',13,10,'cd \ - root directory',13,10,'cat NAME.EXT - display a file',13,10,'edit NAME.EXT - edit a file',13,10,'type("text") - print text',13,10,'/r - reboot',13,10,'/t - show time',13,10,'screencls - clear screen',13,10,'bosver - version',13,10,'aboutbos - about BingoOS',13,10,'/s - shutdown',13,10,'del name.txt - Delete file',13,10,'rmdir directory - Remove empty directory',13,10
+msg_help db 'Commands:',13,10,'help - command list',13,10,'ls / dir - list current directory',13,10,'mkdir NAME - create directory',13,10,'cd NAME - change directory',13,10,'cd .. - parent directory',13,10,'cd \ - root directory',13,10,'cat NAME.EXT - display a file',13,10,'edit NAME.EXT - edit a file',13,10,'type("text") - print text',13,10,'/r - reboot',13,10,'/t - show time',13,10,'cts - clear screen',13,10,'bosver - version',13,10,'aboutbos - about BingoOS',13,10,'/s - shutdown',13,10,'del name.txt - Delete file',13,10,'rmdir directory - Remove directory',13,10,0
 msg_unknown db 'Unknown command.',13,10,0
 msg_edit_usage db 'Usage: edit File.TXT (8.3 format, 8 - name symbols, 3 - extension)',13,10,0
 msg_drive_c db 'Drive C: selected',13,10,0
@@ -678,7 +773,6 @@ msg_del_error db 'Delete failed',13,10,0
 msg_del_not_found db 'File not found',13,10,0
 msg_del_is_directory db 'Cannot delete directory',13,10,0
 msg_rmdir_ok db 'Directory deleted',13,10,0
-msg_rmdir_not_empty db 'Directory is not empty',13,10,0
 msg_rmdir_not_found db 'Directory not found',13,10,0
 msg_rmdir_error db 'Directory delete failed',13,10,0
 msg_usage_del   db 'Usage: del file.txt',13,10,0
